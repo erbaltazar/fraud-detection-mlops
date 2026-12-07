@@ -1,70 +1,124 @@
-import os
-from pathlib import Path
-import joblib
+import mlflow
+import mlflow.sklearn
+from mlflow import MlflowClient
+from mlflow.models import infer_signature
 import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.metrics import average_precision_score, classification_report, roc_auc_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder
 from xgboost import XGBClassifier
-from sklearn.metrics import classification_report, roc_auc_score, average_precision_score
 
-def train_xgboost_model(X_train: pd.DataFrame, y_train: pd.Series) -> XGBClassifier:
-    """
-    Initializes and fits an XGBoost classifier with settings
-    tailored for imbalanced financial tabular data.
-    """
-    print("\n" + "="*30)
-    print("TRAINING XGBOOST MODEL")
-    print("="*30)
-    
-    # 1. Calculate class imbalance ratio
-    neg_count = (y_train == 0).sum()
-    pos_count = (y_train == 1).sum()
-    scale_weight = neg_count / pos_count
-    print(f"Class Imbalance Ratio (scale_pos_weight): {scale_weight:.2f}")
+from src.config import (
+    CATEGORICAL_FEATURES,
+    FEATURE_COLUMNS,
+    MLFLOW_EXPERIMENT_NAME,
+    MLFLOW_TRACKING_URI,
+    MODEL_ALIAS,
+    NUMERIC_FEATURES,
+    REGISTERED_MODEL_NAME,
+)
 
-    # 2. Instantiate XGBoost Classifier
-    model = XGBClassifier(
-        n_estimators=100,          # Number of decision trees
-        max_depth=6,               # Maximum tree depth to prevent overfitting
-        learning_rate=0.1,         # Step size shrinkage
-        scale_pos_weight=scale_weight,  # Penalize missing a fraud case heavily
-        enable_categorical=True,   # Native categorical support for pandas category dtypes
-        tree_method="hist",        # Fast histogram-based tree building
-        random_state=42,
-        eval_metric="aucpr"        # Optimize for Area Under Precision-Recall Curve
+
+def build_pipeline(scale_pos_weight: float) -> Pipeline:
+    """Bundles text encoding + XGBoost into one self-contained model."""
+    preprocessor = ColumnTransformer(
+        transformers=[
+            ("num", "passthrough", NUMERIC_FEATURES),
+            (
+                "cat",
+                OneHotEncoder(handle_unknown="ignore", sparse_output=False),
+                CATEGORICAL_FEATURES,
+            ),
+        ],
+        remainder="drop",
     )
-    
-    print("Fitting model to training data...")
-    model.fit(X_train, y_train)
-    print("Model training complete.")
-    
-    return model
 
-def evaluate_model(model: XGBClassifier, X_test: pd.DataFrame, y_test: pd.Series):
-    """
-    Evaluates the trained model against the quarantined test dataset.
-    """
-    print("\n" + "="*30)
-    print("EVALUATING MODEL PERFORMANCE")
-    print("="*30)
-    
-    # Raw binary predictions (0 or 1)
-    y_pred = model.predict(X_test)
-    # Probability scores (0.0 to 1.0)
-    y_prob = model.predict_proba(X_test)[:, 1]
-    
-    # Financial metrics that matter in production
-    roc_auc = roc_auc_score(y_test, y_prob)
-    pr_auc = average_precision_score(y_test, y_prob)
-    
-    print(f"ROC-AUC Score: {roc_auc:.4f}")
-    print(f"PR-AUC (Precision-Recall) Score: {pr_auc:.4f}\n")
-    print("Classification Report:")
-    print(classification_report(y_test, y_pred, digits=4))
+    classifier = XGBClassifier(
+        n_estimators=100,
+        max_depth=6,
+        learning_rate=0.1,
+        scale_pos_weight=scale_pos_weight,
+        tree_method="hist",
+        random_state=42,
+        eval_metric="aucpr",
+    )
 
-def save_model_artifact(model: XGBClassifier, output_dir: Path = Path("models")):
-    """
-    Serializes the trained model object to disk.
-    """
-    output_dir.mkdir(parents=True, exist_ok=True)
-    model_path = output_dir / "xgboost_fraud_model.joblib"
-    joblib.dump(model, model_path)
-    print(f"\nModel artifact saved successfully to: {model_path}")
+    return Pipeline(steps=[("preprocessor", preprocessor), ("classifier", classifier)])
+
+
+def train_and_register(
+    X_train: pd.DataFrame,
+    X_test: pd.DataFrame,
+    y_train: pd.Series,
+    y_test: pd.Series,
+    promote_to_production: bool = True,
+) -> str:
+    # Keep only the 4 shared features and enforce clean data types
+    X_train = X_train[FEATURE_COLUMNS].copy()
+    X_test = X_test[FEATURE_COLUMNS].copy()
+    for col in NUMERIC_FEATURES:
+        X_train[col] = X_train[col].astype("float64")
+        X_test[col] = X_test[col].astype("float64")
+    for col in CATEGORICAL_FEATURES:
+        X_train[col] = X_train[col].astype("string").fillna("unknown")
+        X_test[col] = X_test[col].astype("string").fillna("unknown")
+
+    neg_count = int((y_train == 0).sum())
+    pos_count = int((y_train == 1).sum())
+    scale_weight = neg_count / pos_count
+
+    mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
+    mlflow.set_experiment(MLFLOW_EXPERIMENT_NAME)
+
+    with mlflow.start_run():
+        pipeline = build_pipeline(scale_weight)
+        pipeline.fit(X_train, y_train)
+
+        y_pred = pipeline.predict(X_test)
+        y_prob = pipeline.predict_proba(X_test)[:, 1]
+
+        roc_auc = float(roc_auc_score(y_test, y_prob))
+        pr_auc = float(average_precision_score(y_test, y_prob))
+
+        mlflow.log_params(
+            {
+                "features": ",".join(FEATURE_COLUMNS),
+                "n_estimators": 100,
+                "max_depth": 6,
+                "learning_rate": 0.1,
+                "scale_pos_weight": round(scale_weight, 4),
+            }
+        )
+        mlflow.log_metrics({"roc_auc": roc_auc, "pr_auc": pr_auc})
+
+        print(f"ROC-AUC: {roc_auc:.4f} | PR-AUC: {pr_auc:.4f}")
+        print(classification_report(y_test, y_pred, digits=4))
+
+        # Tell MLflow this model returns fraud probabilities, not just 0 or 1
+        input_example = X_test.head(5)
+        signature = infer_signature(input_example, pipeline.predict_proba(input_example))
+
+        model_info = mlflow.sklearn.log_model(
+            sk_model=pipeline,
+            name="fraud_model",
+            input_example=input_example,
+            signature=signature,
+            pyfunc_predict_fn="predict_proba",
+            serialization_format="cloudpickle",
+            registered_model_name=REGISTERED_MODEL_NAME,
+        )
+
+        # Tag this uploaded model version as @production so the API knows which one to load
+        if promote_to_production:
+            client = MlflowClient()
+            versions = client.search_model_versions(f"name='{REGISTERED_MODEL_NAME}'")
+            latest_version = max(int(v.version) for v in versions)
+            client.set_registered_model_alias(
+                name=REGISTERED_MODEL_NAME,
+                alias=MODEL_ALIAS,
+                version=str(latest_version),
+            )
+            print(f"Assigned alias '@{MODEL_ALIAS}' to {REGISTERED_MODEL_NAME} v{latest_version}")
+
+        return model_info.model_uri
