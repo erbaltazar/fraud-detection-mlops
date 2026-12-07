@@ -6,7 +6,9 @@ confluent-kafka
 psycopg[binary]
 psycopg_pool
 xgboost
+scikit-learn
 pandas
-joblib
 redis
 groq
+huey
+cloudpickle

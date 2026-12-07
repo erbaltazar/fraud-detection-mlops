@@ -1,4 +1,17 @@
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: mlflow-artifacts-pvc
+  namespace: default
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 5Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -8,6 +21,8 @@ metadata:
     app: mlflow
 spec:
   replicas: 1
+  strategy:
+    type: Recreate # Required for ReadWriteOnce PVC on single-node k3s
   selector:
     matchLabels:
       app: mlflow
@@ -16,17 +31,21 @@ spec:
       labels:
         app: mlflow
     spec:
+      imagePullSecrets:
+        - name: ghcr-secret
       containers:
         - name: mlflow
-          # Reusing your multi-arch image since mlflow is now locked in requirements.txt
           image: ghcr.io/erbaltazar/fraud-detection-mlops:latest
-          command: ["mlflow", "server"]
+          command: ["/bin/sh", "-c"]
           args:
-            - "--host=0.0.0.0"
-            - "--port=5000"
-            - "--backend-store-uri=$(NEON_DATABASE_URL)"
-            - "--default-artifact-root=/mnt/mlflow/artifacts"
-            - "--workers=1"
+            - >-
+              exec mlflow server
+              --host=0.0.0.0
+              --port=5000
+              --backend-store-uri="$NEON_DATABASE_URL"
+              --serve-artifacts
+              --artifacts-destination=/mnt/mlflow/artifacts
+              --workers=1
           envFrom:
             - secretRef:
                 name: fraud-api-secrets
@@ -44,7 +63,8 @@ spec:
               mountPath: /mnt/mlflow/artifacts
       volumes:
         - name: mlflow-artifacts
-          emptyDir: {}
+          persistentVolumeClaim:
+            claimName: mlflow-artifacts-pvc
 ---
 apiVersion: v1
 kind: Service
