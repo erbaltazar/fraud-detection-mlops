@@ -45,7 +45,11 @@ spec:
               --backend-store-uri="$NEON_DATABASE_URL"
               --serve-artifacts
               --artifacts-destination=/mnt/mlflow/artifacts
+              --allowed-hosts="mlflow-service,mlflow-service:5000,localhost,localhost:5000,127.0.0.1,127.0.0.1:5000"
               --workers=1
+          env:
+            - name: MLFLOW_SERVER_ENABLE_JOB_EXECUTION
+              value: "false"
           envFrom:
             - secretRef:
                 name: fraud-api-secrets
