@@ -28,4 +28,4 @@ COPY data/raw/Base.zip ./data/raw/Base.zip
 EXPOSE 8000
 
 # CRITICAL FIX 3: Run the FastAPI web server, NOT the training script
-CMD ["uvicorn", "src.api:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["sh", "-c", "mkdir -p /app/src/features/data && (cd /app/src/features && feast apply) && exec uvicorn src.api:app --host 0.0.0.0 --port 8000"]
