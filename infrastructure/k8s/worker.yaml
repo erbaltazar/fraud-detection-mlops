@@ -20,7 +20,7 @@ spec:
       containers:
         - name: worker
           image: ghcr.io/erbaltazar/fraud-detection-mlops:latest
-          command: ["huey_consumer", "src.tasks.huey", "-w", "1", "-d", "1.0"]
+          command: ["huey_consumer", "src.tasks.huey", "-w", "1", "-s", "60", "-n"]
           envFrom:
             - secretRef:
                 name: fraud-api-secrets
